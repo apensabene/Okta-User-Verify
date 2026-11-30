@@ -7,13 +7,9 @@ const rateLimit = require('express-rate-limit');
 const { v4: uuidv4 } = require('uuid');
 
 const app = express();
-<<<<<<< HEAD
 app.use(helmet());
-app.use(express.json());
-=======
 app.disable('x-powered-by');
 app.use(express.json({ limit: '100kb' }));
->>>>>>> 3f2c92f (Sanitize request IDs and error messages in Express logs)
 
 // Configuration
 const OKTA_ORG_URL = (process.env.OKTA_ORG_URL || '').replace(/\/+$/, '');
