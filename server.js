@@ -1,15 +1,16 @@
-require('dotenv').config();
+import dotenv from 'dotenv';
+dotenv.config();
 
-const express = require('express');
-const helmet = require('helmet');
-const path = require('path');
-const rateLimit = require('express-rate-limit');
-const { v4: uuidv4 } = require('uuid');
+import express, { json } from 'express';
+import helmet from 'helmet';
+import { join } from 'path';
+import rateLimit from 'express-rate-limit';
+import { v4 as uuidv4 } from 'uuid';
 
 const app = express();
 app.use(helmet());
 app.disable('x-powered-by');
-app.use(express.json({ limit: '100kb' }));
+app.use(json({ limit: '100kb' }));
 
 // Configuration
 const OKTA_ORG_URL = (process.env.OKTA_ORG_URL || '').replace(/\/+$/, '');
@@ -286,7 +287,7 @@ async function pollPushResult(pollLink, timeoutMs = POLL_TIMEOUT, pollIntervalMs
 // ============================================================================
 
 app.get('/', rootPageLimiter, (req, res) => {
-  res.sendFile(path.join(__dirname, 'public.html'));
+  res.sendFile(join(__dirname, 'public.html'));
 });
 
 app.get('/health', (req, res) => {
@@ -343,3 +344,174 @@ app.get('/okta-factors', oktaLookupLimiter, asyncHandler(async (req, res) => {
   }
 
   try {
+    const user = await findUserByLogin(login);
+    const factors = await oktaRequest(`/api/v1/users/${encodeURIComponent(user.id)}/factors`);
+
+    res.json({
+      userId: user.id,
+      login: user.profile?.login,
+      factors: factors.map(f => ({
+        id: f.id,
+        factorType: f.factorType,
+        provider: f.provider,
+        status: f.status
+      })),
+      requestId: req.id
+    });
+  } catch (err) {
+    const code = err.code || 'UNKNOWN_ERROR';
+    console.error('[%s] Factors lookup error: %s', req.id, sanitizeLogValue(code, 64));
+    res.status(500).json({
+      error: 'Error retrieving factors',
+      details: err.message,
+      requestId: req.id
+    });
+  }
+}));
+
+app.post('/verify/push', verifyPushLimiter, asyncHandler(async (req, res) => {
+  const login = typeof req.body?.login === 'string' ? req.body.login.trim() : '';
+  const agent = sanitizeLogValue(req.headers['x-agent-id'], 128) || 'unknown';
+  const caseId = sanitizeLogValue(req.body?.caseId, 128) || 'none';
+  const reason = sanitizeLogValue(req.body?.reason, 256) || 'unspecified';
+
+  if (!login) {
+    return res.status(400).json({
+      status: 'failed',
+      error: 'login is required',
+      requestId: req.id
+    });
+  }
+
+  try {
+    const user = await findUserByLogin(login);
+    const pushFactor = await getActivePushFactor(user.id);
+    const { initial, pollLink } = await startPushVerification(user.id, pushFactor.id);
+    const result = await pollPushResult(pollLink);
+
+    const logEntry = {
+      event: 'PUSH_VERIFY',
+      requestId: req.id,
+      agent,
+      caseId,
+      reason,
+      login: sanitizeLogValue(login, 256),
+      userId: user.id,
+      factorId: pushFactor.id,
+      result: result.status,
+      initialFactorResult: initial.factorResult || null,
+      timestamp: new Date().toISOString()
+    };
+
+    console.log(JSON.stringify(logEntry));
+
+    if (result.status === 'verified') {
+      return res.json({ status: 'verified', requestId: req.id });
+    }
+
+    if (result.status === 'failed') {
+      return res.json({
+        status: 'failed',
+        details: result.raw || null,
+        requestId: req.id
+      });
+    }
+
+    if (result.status === 'timeout') {
+      return res.json({
+        status: 'timeout',
+        requestId: req.id
+      });
+    }
+
+    return res.status(502).json({
+      status: 'failed',
+      error: 'Unexpected push verification state',
+      details: result.raw || null,
+      requestId: req.id
+    });
+  } catch (err) {
+    const code = err.code || 'UNKNOWN_ERROR';
+    console.error('[%s] Push verification error: %s', req.id, sanitizeLogValue(code, 64));
+
+    if (code === 'USER_NOT_FOUND') {
+      return res.status(404).json({
+        status: 'failed',
+        error: 'User not found',
+        requestId: req.id
+      });
+    }
+
+    if (code === 'AMBIGUOUS_USER_MATCH') {
+      return res.status(409).json({
+        status: 'failed',
+        error: 'Ambiguous user match',
+        requestId: req.id
+      });
+    }
+
+    if (code === 'NO_ACTIVE_PUSH_FACTOR') {
+      return res.status(400).json({
+        status: 'failed',
+        error: 'User has no active Okta Verify push factor',
+        requestId: req.id
+      });
+    }
+
+    return res.status(500).json({
+      status: 'failed',
+      error: 'Error during push verification',
+      details: err.message,
+      requestId: req.id
+    });
+  }
+}));
+
+// Global error handler middleware
+app.use((err, req, res, next) => {
+  const safeReqId = req?.id || uuidv4();
+  const safeCode = sanitizeLogValue(err?.code || 'INTERNAL_ERROR', 64);
+  console.error('[%s] Unhandled error: %s', safeReqId, safeCode);
+
+  res.status(err?.status || 500).json({
+    error: 'Internal server error',
+    details: process.env.NODE_ENV === 'development' ? err?.message : undefined,
+    requestId: safeReqId
+  });
+});
+
+// ============================================================================
+// Server startup
+// ============================================================================
+
+const server = app.listen(PORT, HOST, () => {
+  console.log(`Okta User Verify backend listening on http://${HOST}:${PORT}`);
+});
+
+const gracefulShutdown = (signal) => {
+  console.log(`${signal} received, shutting down gracefully...`);
+
+  server.close(() => {
+    console.log('Server closed');
+    process.exit(0);
+  });
+
+  setTimeout(() => {
+    console.error('Forced shutdown after timeout');
+    process.exit(1);
+  }, 10000);
+};
+
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+
+process.on('uncaughtException', (err) => {
+  console.error('Uncaught Exception:', sanitizeLogValue(err?.code || err?.message || 'UNCAUGHT_EXCEPTION', 128));
+  process.exit(1);
+});
+
+process.on('unhandledRejection', (reason) => {
+  const detail = reason instanceof Error ? (reason.code || reason.message) : reason;
+  console.error('Unhandled Rejection:', sanitizeLogValue(detail || 'UNHANDLED_REJECTION', 128));
+  process.exit(1);
+});
